@@ -2884,8 +2884,13 @@ export default function App(): JSX.Element | null {
   ) => {
     const machine = machines.find((m) => m.id === machineId);
     if (machine) {
+      // Already part of an R&F pair: changing it to Combination R&F again
+      // would split it into a second pair, so leave it as it is
+      if (newType === "combination_rf" && machine.type.includes("(R&F)")) {
+        // nothing to change
+      }
       // Handle Combination R&F - create TWO machines (General + Fluoro)
-      if (newType === "combination_rf") {
+      else if (newType === "combination_rf") {
         const baseLocation = machine.location.replace(/ \([RF]\)$/, ""); // Remove any existing (R) or (F) suffix
 
         const generalMachine: Machine = {
