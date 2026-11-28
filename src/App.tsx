@@ -3080,7 +3080,35 @@ export default function App(): JSX.Element | null {
     deleteMachineFromFirestore(machineId);
   };
 
+  // The other half of an R&F pair: same facility, same location with the
+  // opposite (R)/(F) suffix. Covers imported and XX R&F machines alike.
+  const findRFPartner = (machine: Machine, list: Machine[]) => {
+    if (!machine.type.includes("(R&F)")) return undefined;
+    const match = machine.location.match(/^(.*) \(([RF])\)$/);
+    if (!match) return undefined;
+    const partnerLocation = `${match[1]} (${match[2] === "R" ? "F" : "R"})`;
+    return list.find(
+      (m) =>
+        m.id !== machine.id &&
+        m.entityId === machine.entityId &&
+        m.location === partnerLocation &&
+        m.type.includes("(R&F)")
+    );
+  };
+
   const deleteMachine = (machineId: string) => {
+    // An R&F machine is always deleted together with its partner
+    const target = machines.find((m) => m.id === machineId);
+    const rfPartner = target && findRFPartner(target, machines);
+    if (rfPartner) {
+      setMachines((prev) =>
+        prev.filter((m) => m.id !== machineId && m.id !== rfPartner.id)
+      );
+      deleteMachineFromFirestore(machineId);
+      deleteMachineFromFirestore(rfPartner.id);
+      return;
+    }
+
     setMachines((prev) => {
       const machineToDelete = prev.find((m) => m.id === machineId);
       if (!machineToDelete) return prev;
@@ -5627,8 +5655,17 @@ export default function App(): JSX.Element | null {
                 </button>
                 <button
                   onClick={() => {
+                    const machine = machines.find(
+                      (m) => m.id === machineMenuId
+                    );
+                    const partner =
+                      machine && findRFPartner(machine, machines);
                     if (
-                      confirm("Are you sure you want to delete this machine?")
+                      confirm(
+                        partner
+                          ? `This machine is part of an R&F pair. Deleting it will also delete ${partner.location}. Are you sure?`
+                          : "Are you sure you want to delete this machine?"
+                      )
                     ) {
                       deleteMachine(machineMenuId);
                       setMachineMenuId(null);
