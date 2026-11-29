@@ -52,6 +52,7 @@ import { auth, db } from "./firebase";
 import {
   onAuthStateChanged,
   signInWithEmailAndPassword,
+  sendPasswordResetEmail,
   createUserWithEmailAndPassword,
   updateProfile,
   signOut,
@@ -1586,6 +1587,8 @@ const getAuthErrorMessage = (code: string | undefined): string => {
       return "An account with that email already exists. Try logging in instead.";
     case "auth/weak-password":
       return "Password must be at least 6 characters.";
+    case "auth/missing-email":
+      return "Please enter your email.";
     case "auth/missing-password":
       return "Please enter your password.";
     case "auth/too-many-requests":
@@ -1723,7 +1726,9 @@ export default function App(): JSX.Element | null {
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
   const [authError, setAuthError] = useState<string | null>(null);
-  const [authScreen, setAuthScreen] = useState<"welcome" | "login" | "signup">(
+  const [authScreen, setAuthScreen] = useState<
+    "welcome" | "login" | "signup" | "reset"
+  >(
     "welcome"
   );
   const [authEmail, setAuthEmail] = useState("");
@@ -1732,6 +1737,8 @@ export default function App(): JSX.Element | null {
   const [authLastName, setAuthLastName] = useState("");
   const [authInstitution, setAuthInstitution] = useState("");
   const [authSubmitting, setAuthSubmitting] = useState(false);
+  // Forgot password: true once the reset email has been sent
+  const [resetEmailSent, setResetEmailSent] = useState(false);
   const [userProfile, setUserProfile] = useState<UserProfile | null>(null);
   const [profileLoading, setProfileLoading] = useState(true);
 
@@ -2081,8 +2088,11 @@ export default function App(): JSX.Element | null {
   };
 
   // --- AUTH FUNCTIONS ---
-  const switchAuthScreen = (screen: "welcome" | "login" | "signup") => {
+  const switchAuthScreen = (
+    screen: "welcome" | "login" | "signup" | "reset"
+  ) => {
     setAuthError(null);
+    setResetEmailSent(false);
     setAuthPassword("");
     setAuthScreen(screen);
   };
@@ -2140,6 +2150,34 @@ export default function App(): JSX.Element | null {
     } catch (error: any) {
       console.error("Auth error:", error);
       setAuthError(getAuthErrorMessage(error?.code));
+    } finally {
+      setAuthSubmitting(false);
+    }
+  };
+
+  // --- FORGOT PASSWORD ---
+  // Firebase emails a link to set a new password. The same message is shown
+  // whether or not an account exists, so the screen can't be used to find
+  // out who has one.
+  const handlePasswordReset = async (e: React.FormEvent) => {
+    e.preventDefault();
+    setAuthError(null);
+    const email = authEmail.trim();
+    if (!email) {
+      setAuthError("Please enter your email.");
+      return;
+    }
+    setAuthSubmitting(true);
+    try {
+      await sendPasswordResetEmail(auth, email);
+      setResetEmailSent(true);
+    } catch (error: any) {
+      if (error?.code === "auth/user-not-found") {
+        setResetEmailSent(true);
+      } else {
+        console.error("Password reset error:", error);
+        setAuthError(getAuthErrorMessage(error?.code));
+      }
     } finally {
       setAuthSubmitting(false);
     }
@@ -4333,6 +4371,76 @@ export default function App(): JSX.Element | null {
       );
     }
 
+    // Forgot password
+    if (authScreen === "reset") {
+      return renderAuthShell(
+        <div className="bg-white rounded-2xl shadow-2xl w-full p-8">
+          <button
+            onClick={() => switchAuthScreen("login")}
+            className="p-2 -ml-2 -mt-2 mb-2 text-slate-500 hover:bg-slate-50 rounded-full active:scale-95 transition-transform"
+            title="Back"
+          >
+            <ArrowLeft size={20} />
+          </button>
+
+          <div className="flex items-center justify-center gap-3 mb-6">
+            <div className="bg-blue-600 p-3 rounded-xl">
+              <ScanLine className="text-white h-7 w-7" />
+            </div>
+            <h1 className="text-3xl font-bold text-slate-800">RLiS</h1>
+          </div>
+
+          <h2 className="text-xl font-bold text-slate-700 mb-1 text-center">
+            Reset Your Password
+          </h2>
+
+          {resetEmailSent ? (
+            <>
+              <div className="bg-emerald-50 border border-emerald-200 text-emerald-700 p-3 rounded-lg my-6 text-sm flex items-start gap-2">
+                <CheckCircle size={16} className="mt-0.5 shrink-0" />
+                <span>
+                  If an account exists for {authEmail.trim()}, we've sent it a
+                  link to reset your password. Check your inbox (and spam
+                  folder), then come back and log in.
+                </span>
+              </div>
+              <button
+                onClick={() => switchAuthScreen("login")}
+                className="w-full py-3 bg-blue-600 text-white font-bold rounded-lg hover:bg-blue-700 active:scale-95 transition-all flex items-center justify-center gap-2"
+              >
+                <LogIn size={18} />
+                Back to Log In
+              </button>
+            </>
+          ) : (
+            <>
+              <p className="text-sm text-slate-400 text-center mb-6">
+                Enter your email and we'll send you a link to set a new
+                password
+              </p>
+
+              {renderAuthError()}
+
+              <form
+                onSubmit={handlePasswordReset}
+                className="space-y-4"
+                noValidate
+              >
+                {renderAuthInput("Email", <Mail size={16} />, {
+                  type: "email",
+                  value: authEmail,
+                  onChange: (e) => setAuthEmail(e.target.value),
+                  placeholder: "you@example.com",
+                  autoComplete: "email",
+                })}
+                {renderSubmitButton("Send Reset Link", <Mail size={18} />)}
+              </form>
+            </>
+          )}
+        </div>
+      );
+    }
+
     const isLogin = authScreen === "login";
     return renderAuthShell(
       <div className="bg-white rounded-2xl shadow-2xl w-full p-8">
@@ -4404,6 +4512,17 @@ export default function App(): JSX.Element | null {
             placeholder: isLogin ? "Enter password" : "At least 6 characters",
             autoComplete: isLogin ? "current-password" : "new-password",
           })}
+          {isLogin && (
+            <div className="text-right -mt-2">
+              <button
+                type="button"
+                onClick={() => switchAuthScreen("reset")}
+                className="text-xs text-blue-600 font-bold hover:underline"
+              >
+                Forgot password?
+              </button>
+            </div>
+          )}
           {renderSubmitButton(
             isLogin ? "Log In" : "Create Account",
             isLogin ? <LogIn size={18} /> : <ArrowRight size={18} />
