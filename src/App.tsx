@@ -55,6 +55,9 @@ import {
   sendPasswordResetEmail,
   createUserWithEmailAndPassword,
   updateProfile,
+  updatePassword,
+  reauthenticateWithCredential,
+  EmailAuthProvider,
   signOut,
   User as FirebaseUser,
 } from "firebase/auth";
@@ -1787,8 +1790,23 @@ export default function App(): JSX.Element | null {
   const [showNoDataModal, setShowNoDataModal] = useState(false);
   const [showLogoutModal, setShowLogoutModal] = useState(false);
   const [settingsTab, setSettingsTab] = useState<
-    "apiKey" | "templates" | "history"
-  >("apiKey");
+    "profile" | "apiKey" | "templates" | "history"
+  >("profile");
+
+  // --- PROFILE TAB STATE ---
+  type FormMessage = { kind: "success" | "error"; text: string } | null;
+  const [profileForm, setProfileForm] = useState<UserProfile>({
+    firstName: "",
+    lastName: "",
+    institution: "",
+  });
+  const [profileSaving, setProfileSaving] = useState(false);
+  const [profileMessage, setProfileMessage] = useState<FormMessage>(null);
+  const [currentPassword, setCurrentPassword] = useState("");
+  const [newPassword, setNewPassword] = useState("");
+  const [confirmPassword, setConfirmPassword] = useState("");
+  const [passwordSaving, setPasswordSaving] = useState(false);
+  const [passwordMessage, setPasswordMessage] = useState<FormMessage>(null);
   const [historyPage, setHistoryPage] = useState(1);
   const [inspectionHistory, setInspectionHistory] = useState<
     Array<{
@@ -2003,6 +2021,23 @@ export default function App(): JSX.Element | null {
   // --- FIRESTORE SYNC: Load inspection history ---
   // Only listens while the History tab is open, and only fetches the newest
   // HISTORY_MAX_ENTRIES entries, to keep Firestore reads low.
+  // Fill the Profile form with the saved profile each time the tab opens,
+  // and clear the password fields and any old messages
+  const isProfileTabOpen = view === "settings" && settingsTab === "profile";
+  useEffect(() => {
+    if (!isProfileTabOpen) return;
+    setProfileForm({
+      firstName: userProfile?.firstName || "",
+      lastName: userProfile?.lastName || "",
+      institution: userProfile?.institution || "",
+    });
+    setProfileMessage(null);
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    setPasswordMessage(null);
+  }, [isProfileTabOpen]);
+
   const isHistoryTabOpen = view === "settings" && settingsTab === "history";
   useEffect(() => {
     if (!currentUser) {
@@ -2095,6 +2130,103 @@ export default function App(): JSX.Element | null {
     setResetEmailSent(false);
     setAuthPassword("");
     setAuthScreen(screen);
+  };
+
+  // --- PROFILE TAB: save name and institution ---
+  const handleProfileSave = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser) return;
+    setProfileMessage(null);
+    const profile: UserProfile = {
+      firstName: profileForm.firstName.trim(),
+      lastName: profileForm.lastName.trim(),
+      institution: profileForm.institution.trim(),
+    };
+    if (!profile.firstName || !profile.lastName || !profile.institution) {
+      setProfileMessage({
+        kind: "error",
+        text: "Please fill in your first name, last name and institution.",
+      });
+      return;
+    }
+    setProfileSaving(true);
+    try {
+      await saveUserProfile(currentUser.uid, profile);
+      await updateProfile(currentUser, {
+        displayName: `${profile.firstName} ${profile.lastName}`,
+      });
+      setProfileForm(profile);
+      setProfileMessage({ kind: "success", text: "Profile saved." });
+    } catch (error) {
+      console.error("Profile save error:", error);
+      setProfileMessage({
+        kind: "error",
+        text: "Couldn't save your profile. Please try again.",
+      });
+    } finally {
+      setProfileSaving(false);
+    }
+  };
+
+  // --- PROFILE TAB: change password ---
+  // Firebase requires a recent sign-in to change a password, so the current
+  // password is checked first.
+  const handlePasswordChange = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!currentUser?.email) return;
+    setPasswordMessage(null);
+    const fail = (text: string) => setPasswordMessage({ kind: "error", text });
+    if (!currentPassword) return fail("Please enter your current password.");
+    if (newPassword.length < 6)
+      return fail("New password must be at least 6 characters.");
+    if (newPassword !== confirmPassword)
+      return fail("The new passwords don't match.");
+    if (newPassword === currentPassword)
+      return fail("The new password must be different from the current one.");
+
+    setPasswordSaving(true);
+    try {
+      await reauthenticateWithCredential(
+        currentUser,
+        EmailAuthProvider.credential(currentUser.email, currentPassword)
+      );
+      await updatePassword(currentUser, newPassword);
+      setCurrentPassword("");
+      setNewPassword("");
+      setConfirmPassword("");
+      setPasswordMessage({ kind: "success", text: "Password changed." });
+    } catch (error: any) {
+      console.error("Password change error:", error);
+      const code = error?.code;
+      fail(
+        code === "auth/wrong-password" ||
+          code === "auth/invalid-credential" ||
+          code === "auth/invalid-login-credentials"
+          ? "Your current password is incorrect."
+          : getAuthErrorMessage(code)
+      );
+    } finally {
+      setPasswordSaving(false);
+    }
+  };
+
+  // --- PROFILE TAB: forgot current password ---
+  const handleProfileResetEmail = async () => {
+    if (!currentUser?.email) return;
+    setPasswordMessage(null);
+    try {
+      await sendPasswordResetEmail(auth, currentUser.email);
+      setPasswordMessage({
+        kind: "success",
+        text: `We've sent a password reset link to ${currentUser.email}.`,
+      });
+    } catch (error: any) {
+      console.error("Password reset error:", error);
+      setPasswordMessage({
+        kind: "error",
+        text: getAuthErrorMessage(error?.code),
+      });
+    }
   };
 
   const saveUserProfile = async (uid: string, profile: UserProfile) => {
@@ -4315,6 +4447,27 @@ export default function App(): JSX.Element | null {
       </div>
     );
 
+  // Green or red message box for the Profile tab's forms
+  const renderFormMessage = (
+    message: { kind: "success" | "error"; text: string } | null
+  ) =>
+    message && (
+      <div
+        className={`p-3 rounded-lg text-sm flex items-start gap-2 border ${
+          message.kind === "success"
+            ? "bg-emerald-50 border-emerald-200 text-emerald-700"
+            : "bg-red-50 border-red-200 text-red-600"
+        }`}
+      >
+        {message.kind === "success" ? (
+          <CheckCircle size={16} className="mt-0.5 shrink-0" />
+        ) : (
+          <AlertCircle size={16} className="mt-0.5 shrink-0" />
+        )}
+        <span>{message.text}</span>
+      </div>
+    );
+
   const renderAuthShell = (content: React.ReactNode) => (
     <div className="min-h-screen bg-gradient-to-br from-blue-600 via-blue-700 to-blue-900 flex items-center justify-center p-4 relative overflow-hidden font-sans">
       {/* Decorative background rings */}
@@ -4639,7 +4792,20 @@ export default function App(): JSX.Element | null {
         <h1 className="text-2xl font-bold mb-4 text-slate-800">Settings</h1>
 
         {/* Tab Navigation */}
-        <div className="flex gap-2 mb-6">
+        <div className="flex flex-wrap gap-2 mb-6">
+          <button
+            onClick={() => setSettingsTab("profile")}
+            className={`px-4 py-2 rounded-lg font-bold text-sm transition-colors ${
+              settingsTab === "profile"
+                ? "bg-blue-600 text-white"
+                : "bg-white text-slate-600 border border-slate-200 hover:bg-slate-50"
+            }`}
+          >
+            <div className="flex items-center gap-2">
+              <User size={16} />
+              Profile
+            </div>
+          </button>
           <button
             onClick={() => setSettingsTab("apiKey")}
             className={`px-4 py-2 rounded-lg font-bold text-sm transition-colors ${
@@ -4682,6 +4848,135 @@ export default function App(): JSX.Element | null {
         </div>
 
         <div className="space-y-6">
+          {/* Profile Tab Content */}
+          {settingsTab === "profile" && (
+            <>
+              {/* NAME & INSTITUTION */}
+              <form
+                onSubmit={handleProfileSave}
+                noValidate
+                className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4"
+              >
+                <div className="flex items-center gap-2">
+                  <User className="text-blue-500" size={20} />
+                  <h3 className="font-bold text-slate-700">Your Details</h3>
+                </div>
+                <p className="text-[11px] text-slate-400 -mt-2">
+                  Your name and initials appear as the inspector on your
+                  reports.
+                </p>
+                {renderFormMessage(profileMessage)}
+                <div className="grid grid-cols-2 gap-3">
+                  {renderAuthInput("First Name", <User size={16} />, {
+                    type: "text",
+                    value: profileForm.firstName,
+                    onChange: (e) =>
+                      setProfileForm((p) => ({ ...p, firstName: e.target.value })),
+                    autoComplete: "given-name",
+                  })}
+                  {renderAuthInput("Last Name", <User size={16} />, {
+                    type: "text",
+                    value: profileForm.lastName,
+                    onChange: (e) =>
+                      setProfileForm((p) => ({ ...p, lastName: e.target.value })),
+                    autoComplete: "family-name",
+                  })}
+                </div>
+                {renderAuthInput("Institution", <Building2 size={16} />, {
+                  type: "text",
+                  value: profileForm.institution,
+                  onChange: (e) =>
+                    setProfileForm((p) => ({
+                      ...p,
+                      institution: e.target.value,
+                    })),
+                  autoComplete: "organization",
+                })}
+                {renderAuthInput("Email", <Mail size={16} />, {
+                  type: "email",
+                  value: currentUser.email || "",
+                  readOnly: true,
+                  disabled: true,
+                })}
+                <button
+                  type="submit"
+                  disabled={profileSaving}
+                  className="w-full py-3 bg-blue-600 text-white font-bold rounded-lg hover:bg-blue-700 active:scale-95 transition-all flex items-center justify-center gap-2 disabled:opacity-60 disabled:active:scale-100"
+                >
+                  {profileSaving ? (
+                    <Loader2 size={18} className="animate-spin" />
+                  ) : (
+                    <CheckCircle size={18} />
+                  )}
+                  Save Profile
+                </button>
+              </form>
+
+              {/* CHANGE PASSWORD */}
+              <form
+                onSubmit={handlePasswordChange}
+                noValidate
+                className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4"
+              >
+                <div className="flex items-center gap-2">
+                  <Lock className="text-blue-500" size={20} />
+                  <h3 className="font-bold text-slate-700">Change Password</h3>
+                </div>
+                {renderFormMessage(passwordMessage)}
+                {/* Hidden username so password managers know which account */}
+                <input
+                  type="email"
+                  value={currentUser.email || ""}
+                  autoComplete="username"
+                  readOnly
+                  hidden
+                />
+                {renderAuthInput("Current Password", <Lock size={16} />, {
+                  type: "password",
+                  value: currentPassword,
+                  onChange: (e) => setCurrentPassword(e.target.value),
+                  placeholder: "Enter current password",
+                  autoComplete: "current-password",
+                })}
+                <div className="text-right -mt-2">
+                  <button
+                    type="button"
+                    onClick={handleProfileResetEmail}
+                    className="text-xs text-blue-600 font-bold hover:underline"
+                  >
+                    Forgot your current password?
+                  </button>
+                </div>
+                {renderAuthInput("New Password", <Lock size={16} />, {
+                  type: "password",
+                  value: newPassword,
+                  onChange: (e) => setNewPassword(e.target.value),
+                  placeholder: "At least 6 characters",
+                  autoComplete: "new-password",
+                })}
+                {renderAuthInput("Confirm New Password", <Lock size={16} />, {
+                  type: "password",
+                  value: confirmPassword,
+                  onChange: (e) => setConfirmPassword(e.target.value),
+                  placeholder: "Type it again",
+                  autoComplete: "new-password",
+                })}
+                <button
+                  type="submit"
+                  disabled={passwordSaving}
+                  className="w-full py-3 bg-blue-600 text-white font-bold rounded-lg hover:bg-blue-700 active:scale-95 transition-all flex items-center justify-center gap-2 disabled:opacity-60 disabled:active:scale-100"
+                >
+                  {passwordSaving ? (
+                    <Loader2 size={18} className="animate-spin" />
+                  ) : (
+                    <Lock size={18} />
+                  )}
+                  Change Password
+                </button>
+              </form>
+            </>
+          )}
+
           {/* API Key Tab Content */}
           {settingsTab === "apiKey" && (
             <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm">
