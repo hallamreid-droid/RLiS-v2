@@ -1690,6 +1690,25 @@ const HISTORY_PAGE_SIZE = 15;
 const HISTORY_MAX_PAGES = 10;
 const HISTORY_MAX_ENTRIES = HISTORY_PAGE_SIZE * HISTORY_MAX_PAGES; // 150
 
+// --- MULTI-TUBE LIMITS ---
+// General, fluoro, CT and accelerator machines can be split into up to
+// MAX_TUBES machines, labelled (1) to (MAX_TUBES). R&F machines are always 2
+// and can't be changed.
+const MAX_TUBES = 5;
+const MULTI_TUBE_TYPES: InspectionType[] = [
+  "general",
+  "fluoroscope",
+  "ct",
+  "accelerator",
+];
+const isRFMachine = (machine: Machine) => machine.type.includes("(R&F)");
+// A whole number from 1 to MAX_TUBES. Empty is not a bad value (it means 1).
+const isValidTubeCount = (value: string) =>
+  /^\d+$/.test(value) && Number(value) >= 1 && Number(value) <= MAX_TUBES;
+const isBadTubeCount = (value: string | undefined) =>
+  !!value && !isValidTubeCount(value);
+const TUBE_COUNT_ERROR = `Please enter a number from 1 to ${MAX_TUBES}. If left unchanged, '# of Tubes' will default to 1 or the last valid value.`;
+
 export default function App(): JSX.Element | null {
   // --- AUTH STATE ---
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
@@ -1810,6 +1829,8 @@ export default function App(): JSX.Element | null {
   // Testing aid: which prompt each step's last scan used, shown under its button
   const [lastScanKind, setLastScanKind] = useState<Record<string, string>>({});
   const [lastScannedText, setLastScannedText] = useState<string>("");
+  // Last valid '# of Tubes' per machine, used to undo a bad value on leaving
+  const lastValidTubeCount = useRef<Record<string, string>>({});
   const [isParsingDetails, setIsParsingDetails] = useState(false);
 
   // --- AUTH LISTENER ---
@@ -3096,10 +3117,110 @@ export default function App(): JSX.Element | null {
     );
   };
 
+  // --- MULTI-TUBE GROUPS ---
+  // A machine split into several tubes is a group of machines that share a
+  // facility, make, model, serial and base location, labelled (1), (2), ...
+  const TUBE_SUFFIX = / \((\d)\)$/;
+  const getBaseLocation = (machine: Machine) =>
+    machine.location.replace(TUBE_SUFFIX, "");
+
+  // Every machine in this machine's tube group (including itself), in tube
+  // order. Ordered by the (n) label, then tube_no, so renumbering never
+  // shuffles which tube is which.
+  const getTubeGroup = (machine: Machine, list: Machine[]) => {
+    const tubeNumber = (m: Machine) =>
+      parseInt(m.location.match(TUBE_SUFFIX)?.[1] || "", 10) ||
+      parseInt(m.data.tube_no || "", 10) ||
+      1;
+    const baseLocation = getBaseLocation(machine);
+    return list
+      .filter(
+        (m) =>
+          m.entityId === machine.entityId &&
+          m.make === machine.make &&
+          m.model === machine.model &&
+          m.serial === machine.serial &&
+          getBaseLocation(m) === baseLocation
+      )
+      .sort((a, b) => tubeNumber(a) - tubeNumber(b));
+  };
+
+  type TubeUpdate = { location: string; tube_no: string; num_tubes: string };
+  type TubePlan = {
+    deleteIds: string[];
+    updates: Record<string, TubeUpdate>;
+    newMachines: Machine[];
+  };
+
+  // Labels for machines kept in a group of `count`, in order. A group of 1
+  // loses its (1) label and goes back to being a single machine.
+  const renumberTubes = (
+    kept: Machine[],
+    baseLocation: string,
+    count: number
+  ): Record<string, TubeUpdate> => {
+    const updates: Record<string, TubeUpdate> = {};
+    kept.forEach((m, idx) => {
+      const update: TubeUpdate = {
+        location: count > 1 ? `${baseLocation} (${idx + 1})` : baseLocation,
+        tube_no: String(idx + 1),
+        num_tubes: String(count),
+      };
+      // Skip machines that already match, to avoid needless writes
+      if (
+        m.location !== update.location ||
+        m.data.tube_no !== update.tube_no ||
+        m.data.num_tubes !== update.num_tubes
+      )
+        updates[m.id] = update;
+    });
+    return updates;
+  };
+
+  // Apply a plan to the app's state and to Firestore. The state change merges
+  // by id onto the latest machines, so it is safe after other queued updates.
+  const applyTubePlan = (plan: TubePlan) => {
+    const { deleteIds, updates, newMachines } = plan;
+    if (
+      !deleteIds.length &&
+      !Object.keys(updates).length &&
+      !newMachines.length
+    )
+      return;
+    setMachines((prev) => [
+      ...prev
+        .filter((m) => !deleteIds.includes(m.id))
+        .map((m) =>
+          updates[m.id]
+            ? {
+                ...m,
+                location: updates[m.id].location,
+                data: {
+                  ...m.data,
+                  tube_no: updates[m.id].tube_no,
+                  num_tubes: updates[m.id].num_tubes,
+                },
+              }
+            : m
+        ),
+      ...newMachines,
+    ]);
+    deleteIds.forEach((id) => deleteMachineFromFirestore(id));
+    Object.entries(updates).forEach(([id, u]) =>
+      patchMachineInFirestore(id, {
+        location: u.location,
+        data: { tube_no: u.tube_no, num_tubes: u.num_tubes },
+      })
+    );
+    newMachines.forEach((m) => saveMachineToFirestore(m));
+  };
+
   const deleteMachine = (machineId: string) => {
-    // An R&F machine is always deleted together with its partner
     const target = machines.find((m) => m.id === machineId);
-    const rfPartner = target && findRFPartner(target, machines);
+    if (!target) return;
+
+    // An R&F machine is always deleted together with its partner
+    const rfPartner = findRFPartner(target, machines);
     if (rfPartner) {
       setMachines((prev) =>
         prev.filter((m) => m.id !== machineId && m.id !== rfPartner.id)
@@ -3109,115 +3230,186 @@ export default function App(): JSX.Element | null {
       return;
     }
 
-    setMachines((prev) => {
-      const machineToDelete = prev.find((m) => m.id === machineId);
-      if (!machineToDelete) return prev;
+    // Not part of a multi-tube group: just delete it
+    if (!TUBE_SUFFIX.test(target.location)) {
+      applyTubePlan({ deleteIds: [machineId], updates: {}, newMachines: [] });
+      return;
+    }
 
-      // Check if this is part of a multi-tube group (has suffix like (1), (2), etc.)
-      const tubeMatch = machineToDelete.location.match(/ \((\d)\)$/);
-      if (!tubeMatch) {
-        // Not a multi-tube machine, just delete it
-        return prev.filter((m) => m.id !== machineId);
-      }
-
-      // Get base location and find all siblings
-      const baseLocation = machineToDelete.location.replace(/ \(\d\)$/, "");
-      const siblingMachines = prev.filter(
-        (m) =>
-          m.id !== machineId && // Exclude the one being deleted
-          m.entityId === machineToDelete.entityId &&
-          m.make === machineToDelete.make &&
-          m.model === machineToDelete.model &&
-          m.serial === machineToDelete.serial &&
-          m.location.replace(/ \(\d\)$/, "") === baseLocation
-      );
-
-      // Remove the deleted machine
-      let updatedMachines = prev.filter((m) => m.id !== machineId);
-
-      if (siblingMachines.length === 0) {
-        // No siblings left, nothing more to do
-        return updatedMachines;
-      }
-
-      if (siblingMachines.length === 1) {
-        // Only one sibling left - revert to single tube
-        const remainingMachine = siblingMachines[0];
-        const revertedMachine = {
-          ...remainingMachine,
-          location: baseLocation, // Remove the (1) suffix
-          data: {
-            ...remainingMachine.data,
-            tube_no: "1",
-            num_tubes: "1",
-          },
-        };
-        patchMachineInFirestore(revertedMachine.id, {
-          location: baseLocation,
-          data: { tube_no: "1", num_tubes: "1" },
-        });
-        return updatedMachines.map((m) =>
-          m.id === remainingMachine.id ? revertedMachine : m
-        );
-      }
-
-      // Multiple siblings remain - renumber them
-      const newTubeCount = siblingMachines.length;
-      const renumberedMachines = siblingMachines
-        .sort((a, b) => {
-          // Sort by current tube number to maintain order
-          const aNum = parseInt(a.data.tube_no || "1", 10);
-          const bNum = parseInt(b.data.tube_no || "1", 10);
-          return aNum - bNum;
-        })
-        .map((m, idx) => {
-          const updated = {
-            ...m,
-            location: `${baseLocation} (${idx + 1})`,
-            data: {
-              ...m.data,
-              tube_no: String(idx + 1),
-              num_tubes: String(newTubeCount),
-            },
-          };
-          patchMachineInFirestore(updated.id, {
-            location: updated.location,
-            data: { tube_no: updated.data.tube_no, num_tubes: updated.data.num_tubes },
-          });
-          return updated;
-        });
-
-      return updatedMachines.map((m) => {
-        const renumbered = renumberedMachines.find((r) => r.id === m.id);
-        return renumbered || m;
-      });
+    // Part of a multi-tube group: delete it and renumber the tubes left
+    const kept = getTubeGroup(target, machines).filter(
+      (m) => m.id !== machineId
+    );
+    applyTubePlan({
+      deleteIds: [machineId],
+      updates: renumberTubes(kept, getBaseLocation(target), kept.length),
+      newMachines: [],
     });
+  };
 
-    deleteMachineFromFirestore(machineId);
+  // --- '# OF TUBES' VALIDATION ---
+  // How many machines are in this machine's tube group. 1 if unsplit.
+  const getTubeGroupSize = (machine: Machine) =>
+    TUBE_SUFFIX.test(machine.location)
+      ? getTubeGroup(machine, machines).length
+      : 1;
+
+  // The value a bad '# of Tubes' on the active machine should go back to, or
+  // null if there is nothing to fix
+  const getTubeCountFix = (): string | null => {
+    const machine = machines.find((m) => m.id === activeMachineId);
+    if (!machine) return null;
+    if (!MULTI_TUBE_TYPES.includes(machine.inspectionType)) return null;
+    if (isRFMachine(machine)) return null;
+    if (!isBadTubeCount(machine.data["num_tubes"])) return null;
+    return (
+      lastValidTubeCount.current[machine.id] ||
+      String(getTubeGroupSize(machine))
+    );
+  };
+
+  const handleTubeCountChange = (value: string) => {
+    if (activeMachineId && isValidTubeCount(value))
+      lastValidTubeCount.current[activeMachineId] = value;
+    updateField("num_tubes", value);
+  };
+
+  const handleTubeCountBlur = (value: string) => {
+    if (isBadTubeCount(value)) alert(TUBE_COUNT_ERROR);
+  };
+
+  // Put a bad '# of Tubes' back to the last valid value before leaving.
+  // Returns the value it was set to, or null if it was fine.
+  const fixBadTubeCount = (): string | null => {
+    const fix = getTubeCountFix();
+    if (fix) updateField("num_tubes", fix);
+    return fix;
+  };
+
+  // --- MULTI-TUBE SYNC ---
+  // Run when leaving an inspection (Back, Complete Inspection, No Data).
+  // Makes the machine's tube group match its '# of Tubes':
+  //  - more tubes: adds machines and labels the group (1) to (n)
+  //  - fewer tubes: after a confirm, deletes the highest-numbered tubes other
+  //    than the one being edited, and renumbers the rest
+  //  - same: just makes sure the labels and counts are right
+  // numTubesOverride is a value just set by fixBadTubeCount, which this
+  // render's `machines` doesn't have yet.
+  const syncTubeGroup = (machineId: string, numTubesOverride?: string) => {
+    const machine = machines.find((m) => m.id === machineId);
+    if (!machine) return;
+    if (!MULTI_TUBE_TYPES.includes(machine.inspectionType)) return;
+    // R&F machines always have 2 tubes (R and F) by design
+    if (isRFMachine(machine)) return;
+
+    const raw = numTubesOverride ?? machine.data["num_tubes"] ?? "";
+    // Empty means "not set": leave the group as it is
+    if (!isValidTubeCount(raw)) return;
+    const numTubes = Number(raw);
+
+    const group = TUBE_SUFFIX.test(machine.location)
+      ? getTubeGroup(machine, machines)
+      : [machine];
+    const baseLocation = getBaseLocation(machine);
+    const currentCount = group.length;
+
+    // A single machine staying single: nothing to do
+    if (numTubes === 1 && currentCount === 1) return;
+
+    if (numTubes >= currentCount) {
+      // Keep every tube in order, then add new ones after the last
+      const newMachines: Machine[] = [];
+      for (let i = currentCount + 1; i <= numTubes; i++) {
+        newMachines.push({
+          id: `${machine.id}_tube${i}_${Date.now()}`,
+          fullDetails: machine.fullDetails,
+          make: machine.make,
+          model: machine.model,
+          serial: machine.serial,
+          type: machine.type,
+          inspectionType: machine.inspectionType,
+          location: `${baseLocation} (${i})`,
+          registrantName: machine.registrantName,
+          entityId: machine.entityId,
+          data: { tube_no: String(i), num_tubes: String(numTubes) },
+          isComplete: false,
+        });
+      }
+      applyTubePlan({
+        deleteIds: [],
+        updates: renumberTubes(group, baseLocation, numTubes),
+        newMachines,
+      });
+      return;
+    }
+
+    // Fewer tubes: remove the highest-numbered ones, never the edited one
+    const others = group.filter((m) => m.id !== machine.id);
+    const toDelete = others.slice(others.length - (currentCount - numTubes));
+    const hasData = (m: Machine) =>
+      m.isComplete ||
+      Object.entries(m.data).some(
+        ([k, v]) => k !== "tube_no" && k !== "num_tubes" && !!v
+      );
+    const ok = window.confirm(
+      `Changing '# of Tubes' to ${numTubes} will delete ${
+        toDelete.length === 1 ? "this machine" : "these machines"
+      }:\n${toDelete
+        .map(
+          (m) =>
+            `  • ${m.location}${hasData(m) ? " (has inspection data)" : ""}`
+        )
+        .join("\n")}\n\nContinue?`
+    );
+    if (!ok) {
+      // Keep the group and put this machine's count back to match it
+      lastValidTubeCount.current[machine.id] = String(currentCount);
+      updateField("num_tubes", String(currentCount));
+      return;
+    }
+    const kept = group.filter((m) => !toDelete.includes(m));
+    applyTubePlan({
+      deleteIds: toDelete.map((m) => m.id),
+      updates: renumberTubes(kept, baseLocation, numTubes),
+      newMachines: [],
+    });
   };
 
   const handleNoData = (reason: "operational" | "facility") => {
     if (!activeMachineId) return;
+    const machineId = activeMachineId;
     const message =
       reason === "operational"
         ? "MACHINE NOT OPERATIONAL"
         : "MACHINE NOT IN FACILITY";
 
-    const updatedMachine = machines.find((m) => m.id === activeMachineId);
+    const tubeFix = getTubeCountFix();
+    const updatedMachine = machines.find((m) => m.id === machineId);
     if (updatedMachine) {
       const updated = {
         ...updatedMachine,
         isComplete: true,
-        data: { ...updatedMachine.data, noDataReason: message },
+        data: {
+          ...updatedMachine.data,
+          ...(tubeFix ? { num_tubes: tubeFix } : {}),
+          noDataReason: message,
+        },
       };
       setMachines((prev) =>
-        prev.map((m) => (m.id === activeMachineId ? updated : m))
+        prev.map((m) => (m.id === machineId ? updated : m))
       );
       patchMachineInFirestore(updated.id, {
         isComplete: true,
-        data: { noDataReason: message },
+        data: {
+          ...(tubeFix ? { num_tubes: tubeFix } : {}),
+          noDataReason: message,
+        },
       });
     }
+
+    // Split or shrink the tube group (after the update above, which it
+    // merges onto)
+    syncTubeGroup(machineId, tubeFix ?? undefined);
 
     setShowNoDataModal(false);
     setActiveMachineId(null);
@@ -3226,173 +3418,36 @@ export default function App(): JSX.Element | null {
 
   const markAsComplete = () => {
     if (!activeMachineId) return;
+    const machineId = activeMachineId;
+    const tubeFix = fixBadTubeCount();
 
     // Use functional update to ensure we read from the latest state
     // This is important because updateField may have queued state changes
     setMachines((prev) => {
-      const machine = prev.find((m) => m.id === activeMachineId);
+      const machine = prev.find((m) => m.id === machineId);
       if (!machine) return prev;
 
       const { noDataReason, ...cleanData } = machine.data;
       const updatedMachine = { ...machine, isComplete: true, data: cleanData };
-      return prev.map((m) => (m.id === activeMachineId ? updatedMachine : m));
+      return prev.map((m) => (m.id === machineId ? updatedMachine : m));
     });
 
-    patchMachineInFirestore(activeMachineId, {
+    patchMachineInFirestore(machineId, {
       isComplete: true,
       data: { noDataReason: deleteField() },
     });
 
-    // Handle multi-tube sync - don't pass machine, let it read from latest state
-    // This ensures consistency since handleMultiTubeSync also uses setMachines
-    handleMultiTubeSync();
+    syncTubeGroup(machineId, tubeFix ?? undefined);
 
     setActiveMachineId(null);
     setView("machine-list");
   };
 
-  // --- MULTI-TUBE HANDLING ---
-  // Pass updatedActiveMachine when the active machine has been modified (e.g., marked complete)
-  const handleMultiTubeSync = (updatedActiveMachine?: Machine) => {
-    if (!activeMachineId) return;
-
-    // Use functional update to ensure we read from the latest state
-    // This is critical because updateField may have queued state changes
-    setMachines((prevMachines) => {
-      // Use the updated machine if provided, otherwise get from latest state
-      const machine =
-        updatedActiveMachine ||
-        prevMachines.find((m) => m.id === activeMachineId);
-      if (!machine) return prevMachines;
-
-      // Only handle multi-tube for types that support it
-      const multiTubeTypes: InspectionType[] = ["general", "fluoroscope", "ct"];
-      if (!multiTubeTypes.includes(machine.inspectionType)) return prevMachines;
-
-      // Skip R&F machines - they already have 2 tubes by design (R and F)
-      // and should not create additional machines based on num_tubes field
-      if (machine.type.includes("(R&F)")) return prevMachines;
-
-      const numTubes = parseInt(machine.data["num_tubes"] || "1", 10);
-      if (numTubes <= 1 || numTubes > 4) return prevMachines;
-
-      // Get the base location (strip any existing tube suffix like " (1)", " (2)", etc.)
-      const baseLocation = machine.location.replace(/ \(\d\)$/, "");
-
-      // Find all existing machines that share the same base characteristics
-      const siblingMachines = prevMachines.filter(
-        (m) =>
-          m.entityId === machine.entityId &&
-          m.make === machine.make &&
-          m.model === machine.model &&
-          m.serial === machine.serial &&
-          m.location.replace(/ \(\d\)$/, "") === baseLocation
-      );
-
-      const currentTubeCount = siblingMachines.length;
-
-      // If we already have the right number of tubes, just ensure suffixes are correct
-      if (currentTubeCount === numTubes) {
-        // Update all siblings to have correct suffixes and num_tubes
-        const updatedMachines = siblingMachines.map((m, idx) => {
-          // If this is the active machine and we have an updated version, use it
-          const baseMachine =
-            m.id === activeMachineId && updatedActiveMachine
-              ? updatedActiveMachine
-              : m;
-          const updatedMachine = {
-            ...baseMachine,
-            location: `${baseLocation} (${idx + 1})`,
-            data: {
-              ...baseMachine.data,
-              tube_no: String(idx + 1),
-              num_tubes: String(numTubes),
-            },
-          };
-          patchMachineInFirestore(updatedMachine.id, {
-            location: updatedMachine.location,
-            data: { tube_no: String(idx + 1), num_tubes: String(numTubes) },
-          });
-          return updatedMachine;
-        });
-
-        return prevMachines.map((m) => {
-          const updated = updatedMachines.find((u) => u.id === m.id);
-          return updated || m;
-        });
-      }
-
-      // Need to add more tubes
-      if (currentTubeCount < numTubes) {
-        // First, update the original machine with (1) suffix if it doesn't have one
-        const updatedOriginal = {
-          ...machine,
-          location: `${baseLocation} (1)`,
-          data: { ...machine.data, tube_no: "1", num_tubes: String(numTubes) },
-        };
-
-        // Update any existing siblings with correct tube numbers
-        const updatedSiblings = siblingMachines
-          .filter((m) => m.id !== machine.id)
-          .map((m, idx) => ({
-            ...m,
-            location: `${baseLocation} (${idx + 2})`,
-            data: {
-              ...m.data,
-              tube_no: String(idx + 2),
-              num_tubes: String(numTubes),
-            },
-          }));
-
-        // Create new machines for additional tubes
-        const newMachines: Machine[] = [];
-        for (let i = currentTubeCount + 1; i <= numTubes; i++) {
-          const newMachine: Machine = {
-            id: `${machine.id}_tube${i}_${Date.now()}`,
-            fullDetails: machine.fullDetails,
-            make: machine.make,
-            model: machine.model,
-            serial: machine.serial,
-            type: machine.type,
-            inspectionType: machine.inspectionType,
-            location: `${baseLocation} (${i})`,
-            registrantName: machine.registrantName,
-            entityId: machine.entityId,
-            data: { tube_no: String(i), num_tubes: String(numTubes) },
-            isComplete: false,
-          };
-          newMachines.push(newMachine);
-        }
-
-        // Save to Firestore
-        patchMachineInFirestore(updatedOriginal.id, {
-          location: updatedOriginal.location,
-          data: { tube_no: "1", num_tubes: String(numTubes) },
-        });
-        updatedSiblings.forEach((m) =>
-          patchMachineInFirestore(m.id, {
-            location: m.location,
-            data: { tube_no: m.data.tube_no, num_tubes: m.data.num_tubes },
-          })
-        );
-        newMachines.forEach((m) => saveMachineToFirestore(m));
-
-        // Return updated state
-        let updated = prevMachines.map((m) => {
-          if (m.id === machine.id) return updatedOriginal;
-          const sibling = updatedSiblings.find((s) => s.id === m.id);
-          return sibling || m;
-        });
-        return [...updated, ...newMachines];
-      }
-
-      return prevMachines;
-    });
-  };
-
   const handleBackFromInspection = () => {
-    // handleMultiTubeSync now uses functional update internally to read latest state
-    handleMultiTubeSync();
+    if (activeMachineId) {
+      const tubeFix = fixBadTubeCount();
+      syncTubeGroup(activeMachineId, tubeFix ?? undefined);
+    }
     setActiveMachineId(null);
     setView("machine-list");
   };
@@ -3425,9 +3480,7 @@ export default function App(): JSX.Element | null {
 
     if (!finalData["tube_no"]) finalData["tube_no"] = "1";
     if (
-      (machine.inspectionType === "general" ||
-        machine.inspectionType === "fluoroscope" ||
-        machine.inspectionType === "ct") &&
+      MULTI_TUBE_TYPES.includes(machine.inspectionType) &&
       !finalData["num_tubes"]
     )
       finalData["num_tubes"] = "1";
@@ -3738,7 +3791,7 @@ export default function App(): JSX.Element | null {
         if (!finalData["door_scatter"]) finalData["door_scatter"] = "<1";
         if (!finalData["console_scatter"]) finalData["console_scatter"] = "<1";
         // Map manual entry fields to template tags
-        finalData["num_tubes"] = machine.data["num_tubes"] || "";
+        finalData["num_tubes"] = machine.data["num_tubes"] || "1";
         finalData["max"] = machine.data["max_energy"] || "";
         finalData["required"] = machine.data["license_required"] || "";
         finalData["license"] = machine.data["license_number"] || "";
@@ -4140,6 +4193,16 @@ export default function App(): JSX.Element | null {
         parseDetailsWithGemini(activeMachine);
       }
     }
+  }, [view, activeMachineId]);
+
+  // When an inspection opens, remember its '# of Tubes' as the last valid
+  // value (or its tube group's size, if the saved value is bad or empty)
+  useEffect(() => {
+    if (view !== "mobile-form" || !activeMachine) return;
+    const saved = activeMachine.data["num_tubes"] || "";
+    lastValidTubeCount.current[activeMachine.id] = isValidTubeCount(saved)
+      ? saved
+      : String(getTubeGroupSize(activeMachine));
   }, [view, activeMachineId]);
 
   // --- UI ROUTER ---
@@ -4829,9 +4892,9 @@ export default function App(): JSX.Element | null {
                   </div>
                 </>
               )}
-              {(activeMachine.inspectionType === "general" ||
-                activeMachine.inspectionType === "fluoroscope" ||
-                activeMachine.inspectionType === "ct") && (
+              {/* Hidden for R&F machines: they always have 2 tubes */}
+              {MULTI_TUBE_TYPES.includes(activeMachine.inspectionType) &&
+                !isRFMachine(activeMachine) && (
                 <div>
                   <label className="text-[10px] font-bold text-slate-500 uppercase">
                     # of Tubes
@@ -4840,7 +4903,8 @@ export default function App(): JSX.Element | null {
                     className="w-full p-2.5 border rounded text-sm font-bold text-slate-700"
                     placeholder="1"
                     value={activeMachine.data["num_tubes"] || ""}
-                    onChange={(e) => updateField("num_tubes", e.target.value)}
+                    onChange={(e) => handleTubeCountChange(e.target.value)}
+                    onBlur={(e) => handleTubeCountBlur(e.target.value)}
                   />
                 </div>
               )}
@@ -4865,19 +4929,9 @@ export default function App(): JSX.Element | null {
               )}
 
               {/* ACCELERATOR MANUAL ENTRY FIELDS */}
+              {/* (# of Tubes is the shared field above) */}
               {activeMachine.inspectionType === "accelerator" && (
                 <>
-                  <div>
-                    <label className="text-[10px] font-bold text-slate-500 uppercase">
-                      # of Tubes
-                    </label>
-                    <input
-                      className="w-full p-2.5 border rounded text-sm font-bold text-slate-700"
-                      placeholder="1"
-                      value={activeMachine.data["num_tubes"] || ""}
-                      onChange={(e) => updateField("num_tubes", e.target.value)}
-                    />
-                  </div>
                   <div>
                     <label className="text-[10px] font-bold text-slate-500 uppercase">
                       Max Energy
