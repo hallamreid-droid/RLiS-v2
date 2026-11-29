@@ -3938,37 +3938,34 @@ export default function App(): JSX.Element | null {
     return finalData;
   };
 
-  // --- DOWNLOAD ZIP HANDLER (SCOPED TO ACTIVE FACILITY) ---
-  const handleDownloadZip = (targetEntityId: string) => {
-    const facilityMachines = machines.filter(
-      (m) => m.entityId === targetEntityId
-    );
-    if (facilityMachines.length === 0) return;
+  // --- ZIP DOWNLOADS (facility list and history) ---
+  // CBCT and Panoramic use the dental template
+  const getTemplateType = (machine: Machine) =>
+    machine.inspectionType === "cbct" || machine.inspectionType === "panoramic"
+      ? "dental"
+      : machine.inspectionType;
 
+  // Builds and downloads a zip of machine pages. Machines whose template
+  // isn't uploaded are left out, and a warning lists which ones.
+  const downloadMachinePagesZip = (
+    completedMachines: Machine[],
+    zipFilename: string,
+    getReportDate: (machine: Machine) => Date
+  ) => {
+    // Template type -> locations of the machines skipped for lack of it
+    const skipped: Record<string, string[]> = {};
     const zip = new PizZip();
+    let pageCount = 0;
     try {
-      let zipFilename = "Inspections.zip";
-      // Use the facility name from the first machine for the filename
-      const entityName = facilityMachines[0]?.registrantName || "Facility";
-      const safeName = entityName
-        .replace(/[^a-z0-9]/gi, "_")
-        .replace(/_{2,}/g, "_");
-      zipFilename = `${safeName}_Machine_Pages.zip`;
-
-      facilityMachines.forEach((machine) => {
-        if (!machine.isComplete) return;
-
-        // CBCT and Panoramic use the dental template
-        const templateType =
-          machine.inspectionType === "cbct" ||
-          machine.inspectionType === "panoramic"
-            ? "dental"
-            : machine.inspectionType;
+      completedMachines.forEach((machine) => {
+        const templateType = getTemplateType(machine);
         const templateBuffer = templates[templateType];
-        if (!templateBuffer) return;
+        if (!templateBuffer) {
+          (skipped[templateType] ||= []).push(machine.location);
+          return;
+        }
 
-        const data = getMachineData(machine);
-
+        const data = getMachineData(machine, getReportDate(machine));
         const zipDoc = new PizZip(templateBuffer);
         const doc = new Docxtemplater(zipDoc, {
           paragraphLoop: true,
@@ -3977,15 +3974,53 @@ export default function App(): JSX.Element | null {
         });
         doc.render(data);
         const blob = doc.getZip().generate({ type: "arraybuffer" });
-
         zip.file(`Inspection_${machine.location}.docx`, blob);
+        pageCount++;
       });
-      const content = zip.generate({ type: "blob" });
-      saveAs(content, zipFilename);
+
+      if (pageCount > 0) {
+        const content = zip.generate({ type: "blob" });
+        saveAs(content, zipFilename);
+      }
     } catch (e) {
       console.error(e);
-      alert("Error generating bulk zip. Check templates.");
+      alert("Error generating zip. Check your template tags!");
+      return;
     }
+
+    const skippedTypes = Object.keys(skipped);
+    if (skippedTypes.length === 0) return;
+    const skippedList = skippedTypes
+      .map(
+        (type) =>
+          `  • ${TEMPLATE_LABELS[type] || type} template: ${skipped[type].join(
+            ", "
+          )}`
+      )
+      .join("\n");
+    alert(
+      pageCount > 0
+        ? `Some machine pages were skipped because their templates aren't uploaded:\n${skippedList}\n\nUpload the missing templates in Settings > Templates, then download again to include them.`
+        : `Nothing was downloaded because the templates for these machine pages aren't uploaded:\n${skippedList}\n\nUpload the missing templates in Settings > Templates, then try again.`
+    );
+  };
+
+  const safeFileName = (name: string) =>
+    name.replace(/[^a-z0-9]/gi, "_").replace(/_{2,}/g, "_");
+
+  // --- DOWNLOAD ZIP HANDLER (SCOPED TO ACTIVE FACILITY) ---
+  const handleDownloadZip = (targetEntityId: string) => {
+    const facilityMachines = machines.filter(
+      (m) => m.entityId === targetEntityId
+    );
+    if (facilityMachines.length === 0) return;
+    // Use the facility name from the first machine for the filename
+    const entityName = facilityMachines[0]?.registrantName || "Facility";
+    downloadMachinePagesZip(
+      facilityMachines.filter((m) => m.isComplete),
+      `${safeFileName(entityName)}_Machine_Pages.zip`,
+      () => new Date()
+    );
   };
 
   // --- DOWNLOAD HISTORY ZIP ---
@@ -3995,48 +4030,13 @@ export default function App(): JSX.Element | null {
       alert("No completed machines to download.");
       return;
     }
-
-    const zip = new PizZip();
-    try {
-      const safeName = entry.facilityName
-        .replace(/[^a-z0-9]/gi, "_")
-        .replace(/_{2,}/g, "_");
-      const zipFilename = `${safeName}_History.zip`;
-
-      completedMachines.forEach((machine) => {
-        const templateType =
-          machine.inspectionType === "cbct" ||
-          machine.inspectionType === "panoramic"
-            ? "dental"
-            : machine.inspectionType;
-        const templateBuffer = templates[templateType];
-        if (!templateBuffer) return;
-
-        // Print the date the machine was completed. Machines archived before
-        // that was recorded fall back to the date the facility was archived.
-        const data = getMachineData(
-          machine,
-          new Date(machine.completedAt || entry.completedAt)
-        );
-
-        const zipDoc = new PizZip(templateBuffer);
-        const doc = new Docxtemplater(zipDoc, {
-          paragraphLoop: true,
-          linebreaks: true,
-          nullGetter: () => "",
-        });
-        doc.render(data);
-        const blob = doc.getZip().generate({ type: "arraybuffer" });
-
-        zip.file(`Inspection_${machine.location}.docx`, blob);
-      });
-
-      const content = zip.generate({ type: "blob" });
-      saveAs(content, zipFilename);
-    } catch (e) {
-      console.error(e);
-      alert("Error generating history zip. Check templates.");
-    }
+    downloadMachinePagesZip(
+      completedMachines,
+      `${safeFileName(entry.facilityName)}_History.zip`,
+      // Print the date the machine was completed. Machines archived before
+      // that was recorded fall back to the date the facility was archived.
+      (machine) => new Date(machine.completedAt || entry.completedAt)
+    );
   };
 
   const generateDoc = (machine: Machine) => {
