@@ -224,7 +224,16 @@ type Machine = {
   entityId: string;
   data: { [key: string]: string };
   isComplete: boolean;
+  // ISO time the machine was first completed. Kept when the inspection is
+  // later updated; cleared by Undo Complete All. Absent on older machines.
+  completedAt?: string;
 };
+
+// When a machine is marked complete, keep the time it was first completed
+const getCompletedAt = (machine: Machine | undefined) =>
+  machine?.isComplete && machine.completedAt
+    ? machine.completedAt
+    : new Date().toISOString();
 
 // --- HELPER FUNCTIONS ---
 const fileToGenerativePart = async (file: File) => {
@@ -3386,9 +3395,11 @@ export default function App(): JSX.Element | null {
     const tubeFix = getTubeCountFix();
     const updatedMachine = machines.find((m) => m.id === machineId);
     if (updatedMachine) {
+      const completedAt = getCompletedAt(updatedMachine);
       const updated = {
         ...updatedMachine,
         isComplete: true,
+        completedAt,
         data: {
           ...updatedMachine.data,
           ...(tubeFix ? { num_tubes: tubeFix } : {}),
@@ -3400,6 +3411,7 @@ export default function App(): JSX.Element | null {
       );
       patchMachineInFirestore(updated.id, {
         isComplete: true,
+        completedAt,
         data: {
           ...(tubeFix ? { num_tubes: tubeFix } : {}),
           noDataReason: message,
@@ -3420,6 +3432,9 @@ export default function App(): JSX.Element | null {
     if (!activeMachineId) return;
     const machineId = activeMachineId;
     const tubeFix = fixBadTubeCount();
+    const completedAt = getCompletedAt(
+      machines.find((m) => m.id === machineId)
+    );
 
     // Use functional update to ensure we read from the latest state
     // This is important because updateField may have queued state changes
@@ -3428,12 +3443,18 @@ export default function App(): JSX.Element | null {
       if (!machine) return prev;
 
       const { noDataReason, ...cleanData } = machine.data;
-      const updatedMachine = { ...machine, isComplete: true, data: cleanData };
+      const updatedMachine = {
+        ...machine,
+        isComplete: true,
+        completedAt,
+        data: cleanData,
+      };
       return prev.map((m) => (m.id === machineId ? updatedMachine : m));
     });
 
     patchMachineInFirestore(machineId, {
       isComplete: true,
+      completedAt,
       data: { noDataReason: deleteField() },
     });
 
@@ -3453,7 +3474,9 @@ export default function App(): JSX.Element | null {
   };
 
   // --- DATA PREPARATION HELPER ---
-  const getMachineData = (machine: Machine) => {
+  // reportDate: the date printed on the page. Defaults to today; history
+  // downloads pass the date the machine was completed.
+  const getMachineData = (machine: Machine, reportDate: Date = new Date()) => {
     // Remove (R) or (F) suffix from location for R&F combo machines
     // Also remove tube number suffixes like (1), (2), (3), (4)
     const cleanLocation = machine.location
@@ -3471,7 +3494,7 @@ export default function App(): JSX.Element | null {
       serial: machine.serial,
       "registration number": cleanLocation,
       "registrant name": machine.registrantName,
-      date: new Date().toLocaleDateString(),
+      date: reportDate.toLocaleDateString(),
       details: machine.fullDetails,
       credential: cleanLocation,
       type: (machine.type || "").toUpperCase(),
@@ -3989,7 +4012,12 @@ export default function App(): JSX.Element | null {
         const templateBuffer = templates[templateType];
         if (!templateBuffer) return;
 
-        const data = getMachineData(machine);
+        // Print the date the machine was completed. Machines archived before
+        // that was recorded fall back to the date the facility was archived.
+        const data = getMachineData(
+          machine,
+          new Date(machine.completedAt || entry.completedAt)
+        );
 
         const zipDoc = new PizZip(templateBuffer);
         const doc = new Docxtemplater(zipDoc, {
@@ -5597,12 +5625,18 @@ export default function App(): JSX.Element | null {
                       setMachines((prev) =>
                         prev.map((m) =>
                           autoCompletedMachineIds.includes(m.id)
-                            ? { ...m, isComplete: false }
+                            ? (() => {
+                                const { completedAt, ...rest } = m;
+                                return { ...rest, isComplete: false };
+                              })()
                             : m
                         )
                       );
                       autoCompletedMachineIds.forEach((id) =>
-                        patchMachineInFirestore(id, { isComplete: false })
+                        patchMachineInFirestore(id, {
+                          isComplete: false,
+                          completedAt: deleteField(),
+                        })
                       );
                       setAutoCompletedMachineIds([]);
                       setShowMachineMenu(false);
@@ -5623,15 +5657,19 @@ export default function App(): JSX.Element | null {
                         // Store them for undo
                         setAutoCompletedMachineIds(incompleteMachineIds);
                         // Mark them all as complete with empty data
+                        const completedAt = new Date().toISOString();
                         setMachines((prev) =>
                           prev.map((m) =>
                             incompleteMachineIds.includes(m.id)
-                              ? { ...m, isComplete: true }
+                              ? { ...m, isComplete: true, completedAt }
                               : m
                           )
                         );
                         incompleteMachineIds.forEach((id) =>
-                          patchMachineInFirestore(id, { isComplete: true })
+                          patchMachineInFirestore(id, {
+                            isComplete: true,
+                            completedAt,
+                          })
                         );
                         setShowMachineMenu(false);
                       }}
