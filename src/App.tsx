@@ -4465,6 +4465,17 @@ export default function App(): JSX.Element | null {
     </div>
   );
 
+  // Profile tab fields: same look as the auth fields, without the icon
+  const renderProfileInput = (
+    label: string,
+    props: React.InputHTMLAttributes<HTMLInputElement>
+  ) => (
+    <div>
+      <label className={authLabelClass}>{label}</label>
+      <input {...props} className={authInputClass.replace("pl-10", "pl-3")} />
+    </div>
+  );
+
   const renderAuthError = () =>
     authError && (
       <div className="bg-red-50 border border-red-200 text-red-600 p-3 rounded-lg mb-4 text-sm flex items-start gap-2">
@@ -4883,24 +4894,16 @@ export default function App(): JSX.Element | null {
                 noValidate
                 className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4"
               >
-                <div className="flex items-center gap-2">
-                  <User className="text-blue-500" size={20} />
-                  <h3 className="font-bold text-slate-700">Your Details</h3>
-                </div>
-                <p className="text-[11px] text-slate-400 -mt-2">
-                  Your name and initials appear as the inspector on your
-                  reports.
-                </p>
                 {renderFormMessage(profileMessage)}
                 <div className="grid grid-cols-2 gap-3">
-                  {renderAuthInput("First Name", <User size={16} />, {
+                  {renderProfileInput("First Name", {
                     type: "text",
                     value: profileForm.firstName,
                     onChange: (e) =>
                       setProfileForm((p) => ({ ...p, firstName: e.target.value })),
                     autoComplete: "given-name",
                   })}
-                  {renderAuthInput("Last Name", <User size={16} />, {
+                  {renderProfileInput("Last Name", {
                     type: "text",
                     value: profileForm.lastName,
                     onChange: (e) =>
@@ -4908,7 +4911,7 @@ export default function App(): JSX.Element | null {
                     autoComplete: "family-name",
                   })}
                 </div>
-                {renderAuthInput("Institution", <Building2 size={16} />, {
+                {renderProfileInput("Institution", {
                   type: "text",
                   value: profileForm.institution,
                   onChange: (e) =>
@@ -4918,7 +4921,7 @@ export default function App(): JSX.Element | null {
                     })),
                   autoComplete: "organization",
                 })}
-                {renderAuthInput("Email", <Mail size={16} />, {
+                {renderProfileInput("Email", {
                   type: "email",
                   value: currentUser.email || "",
                   readOnly: true,
@@ -4930,7 +4933,7 @@ export default function App(): JSX.Element | null {
                     it becomes the current password and the new ones appear */}
                 {changingPassword ? (
                   <>
-                    {renderAuthInput("Current Password", <Lock size={16} />, {
+                    {renderProfileInput("Current Password", {
                       type: "password",
                       value: currentPassword,
                       onChange: (e) => setCurrentPassword(e.target.value),
@@ -4954,14 +4957,14 @@ export default function App(): JSX.Element | null {
                         Cancel
                       </button>
                     </div>
-                    {renderAuthInput("New Password", <Lock size={16} />, {
+                    {renderProfileInput("New Password", {
                       type: "password",
                       value: newPassword,
                       onChange: (e) => setNewPassword(e.target.value),
                       placeholder: "At least 6 characters",
                       autoComplete: "new-password",
                     })}
-                    {renderAuthInput("Confirm New Password", <Lock size={16} />, {
+                    {renderProfileInput("Confirm New Password", {
                       type: "password",
                       value: confirmPassword,
                       onChange: (e) => setConfirmPassword(e.target.value),
@@ -4971,7 +4974,7 @@ export default function App(): JSX.Element | null {
                   </>
                 ) : (
                   <>
-                    {renderAuthInput("Password", <Lock size={16} />, {
+                    {renderProfileInput("Password", {
                       type: "text",
                       value: "********",
                       readOnly: true,
@@ -4990,23 +4993,23 @@ export default function App(): JSX.Element | null {
                   </>
                 )}
 
-                {/* Only shows once something has been edited */}
-                {profileDirty && (
-                  <div className="flex justify-end">
-                    <button
-                      type="submit"
-                      disabled={profileSaving}
-                      className="px-5 py-1.5 bg-blue-600 text-white text-sm font-bold rounded-full shadow-sm hover:bg-blue-700 active:scale-95 transition-all flex items-center gap-1.5 disabled:opacity-60 disabled:active:scale-100"
-                    >
-                      {profileSaving ? (
-                        <Loader2 size={14} className="animate-spin" />
-                      ) : (
-                        <CheckCircle size={14} />
-                      )}
-                      Save
-                    </button>
-                  </div>
-                )}
+                {/* Gray and disabled until something has been edited */}
+                <div className="flex justify-center">
+                  <button
+                    type="submit"
+                    disabled={!profileDirty || profileSaving}
+                    className={`px-6 py-1.5 text-sm font-bold rounded-full transition-all flex items-center gap-1.5 ${
+                      profileDirty
+                        ? "bg-blue-600 text-white shadow-sm hover:bg-blue-700 active:scale-95 disabled:opacity-60 disabled:active:scale-100"
+                        : "bg-slate-200 text-slate-400 cursor-not-allowed"
+                    }`}
+                  >
+                    {profileSaving && (
+                      <Loader2 size={14} className="animate-spin" />
+                    )}
+                    Save
+                  </button>
+                </div>
               </form>
             </>
           )}
