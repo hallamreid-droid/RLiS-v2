@@ -1805,8 +1805,8 @@ export default function App(): JSX.Element | null {
   const [currentPassword, setCurrentPassword] = useState("");
   const [newPassword, setNewPassword] = useState("");
   const [confirmPassword, setConfirmPassword] = useState("");
-  const [passwordSaving, setPasswordSaving] = useState(false);
-  const [passwordMessage, setPasswordMessage] = useState<FormMessage>(null);
+  // Whether the "Change password" fields are showing
+  const [changingPassword, setChangingPassword] = useState(false);
   const [historyPage, setHistoryPage] = useState(1);
   const [inspectionHistory, setInspectionHistory] = useState<
     Array<{
@@ -2035,7 +2035,7 @@ export default function App(): JSX.Element | null {
     setCurrentPassword("");
     setNewPassword("");
     setConfirmPassword("");
-    setPasswordMessage(null);
+    setChangingPassword(false);
   }, [isProfileTabOpen]);
 
   const isHistoryTabOpen = view === "settings" && settingsTab === "history";
@@ -2132,97 +2132,123 @@ export default function App(): JSX.Element | null {
     setAuthScreen(screen);
   };
 
-  // --- PROFILE TAB: save name and institution ---
+  // --- PROFILE TAB: what has been edited ---
+  // The Save button only shows once something differs from what's saved
+  const profileChanged =
+    !!userProfile &&
+    (profileForm.firstName !== userProfile.firstName ||
+      profileForm.lastName !== userProfile.lastName ||
+      profileForm.institution !== userProfile.institution);
+  const passwordChanged =
+    changingPassword && !!(currentPassword || newPassword || confirmPassword);
+  const profileDirty = profileChanged || passwordChanged;
+
+  const openPasswordChange = () => {
+    setProfileMessage(null);
+    setChangingPassword(true);
+  };
+
+  const cancelPasswordChange = () => {
+    setCurrentPassword("");
+    setNewPassword("");
+    setConfirmPassword("");
+    setChangingPassword(false);
+  };
+
+  // --- PROFILE TAB: save ---
+  // Saves the name and institution if they changed, and changes the password
+  // if new ones were entered. Firebase requires a recent sign-in to change a
+  // password, so the current password is checked first.
   const handleProfileSave = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!currentUser) return;
+    if (!currentUser || !profileDirty) return;
     setProfileMessage(null);
+    const fail = (text: string) => setProfileMessage({ kind: "error", text });
+
     const profile: UserProfile = {
       firstName: profileForm.firstName.trim(),
       lastName: profileForm.lastName.trim(),
       institution: profileForm.institution.trim(),
     };
-    if (!profile.firstName || !profile.lastName || !profile.institution) {
-      setProfileMessage({
-        kind: "error",
-        text: "Please fill in your first name, last name and institution.",
-      });
-      return;
+    if (
+      profileChanged &&
+      (!profile.firstName || !profile.lastName || !profile.institution)
+    )
+      return fail("Please fill in your first name, last name and institution.");
+
+    if (passwordChanged) {
+      if (!currentUser.email) return;
+      if (!currentPassword) return fail("Please enter your current password.");
+      if (newPassword.length < 6)
+        return fail("New password must be at least 6 characters.");
+      if (newPassword !== confirmPassword)
+        return fail("The new passwords don't match.");
+      if (newPassword === currentPassword)
+        return fail("The new password must be different from the current one.");
     }
+
     setProfileSaving(true);
+    const saved: string[] = [];
     try {
-      await saveUserProfile(currentUser.uid, profile);
-      await updateProfile(currentUser, {
-        displayName: `${profile.firstName} ${profile.lastName}`,
-      });
-      setProfileForm(profile);
-      setProfileMessage({ kind: "success", text: "Profile saved." });
-    } catch (error) {
-      console.error("Profile save error:", error);
-      setProfileMessage({
-        kind: "error",
-        text: "Couldn't save your profile. Please try again.",
-      });
+      if (profileChanged) {
+        try {
+          await saveUserProfile(currentUser.uid, profile);
+          await updateProfile(currentUser, {
+            displayName: `${profile.firstName} ${profile.lastName}`,
+          });
+          setProfileForm(profile);
+          saved.push("Profile saved.");
+        } catch (error) {
+          console.error("Profile save error:", error);
+          return fail("Couldn't save your profile. Please try again.");
+        }
+      }
+
+      if (passwordChanged && currentUser.email) {
+        try {
+          await reauthenticateWithCredential(
+            currentUser,
+            EmailAuthProvider.credential(currentUser.email, currentPassword)
+          );
+          await updatePassword(currentUser, newPassword);
+          cancelPasswordChange();
+          saved.push("Password changed.");
+        } catch (error: any) {
+          console.error("Password change error:", error);
+          const code = error?.code;
+          const reason =
+            code === "auth/wrong-password" ||
+            code === "auth/invalid-credential" ||
+            code === "auth/invalid-login-credentials"
+              ? "Your current password is incorrect."
+              : getAuthErrorMessage(code);
+          return fail(
+            saved.length
+              ? `Profile saved, but your password wasn't changed. ${reason}`
+              : reason
+          );
+        }
+      }
+
+      setProfileMessage({ kind: "success", text: saved.join(" ") });
     } finally {
       setProfileSaving(false);
-    }
-  };
-
-  // --- PROFILE TAB: change password ---
-  // Firebase requires a recent sign-in to change a password, so the current
-  // password is checked first.
-  const handlePasswordChange = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!currentUser?.email) return;
-    setPasswordMessage(null);
-    const fail = (text: string) => setPasswordMessage({ kind: "error", text });
-    if (!currentPassword) return fail("Please enter your current password.");
-    if (newPassword.length < 6)
-      return fail("New password must be at least 6 characters.");
-    if (newPassword !== confirmPassword)
-      return fail("The new passwords don't match.");
-    if (newPassword === currentPassword)
-      return fail("The new password must be different from the current one.");
-
-    setPasswordSaving(true);
-    try {
-      await reauthenticateWithCredential(
-        currentUser,
-        EmailAuthProvider.credential(currentUser.email, currentPassword)
-      );
-      await updatePassword(currentUser, newPassword);
-      setCurrentPassword("");
-      setNewPassword("");
-      setConfirmPassword("");
-      setPasswordMessage({ kind: "success", text: "Password changed." });
-    } catch (error: any) {
-      console.error("Password change error:", error);
-      const code = error?.code;
-      fail(
-        code === "auth/wrong-password" ||
-          code === "auth/invalid-credential" ||
-          code === "auth/invalid-login-credentials"
-          ? "Your current password is incorrect."
-          : getAuthErrorMessage(code)
-      );
-    } finally {
-      setPasswordSaving(false);
     }
   };
 
   // --- PROFILE TAB: forgot current password ---
   const handleProfileResetEmail = async () => {
     if (!currentUser?.email) return;
-    setPasswordMessage(null);
+    setProfileMessage(null);
     try {
       await sendPasswordResetEmail(auth, currentUser.email);
-      setPasswordMessage({
+      setProfileMessage({
         kind: "success",
         text: `We've sent a password reset link to ${currentUser.email}.`,
       });
     } catch (error: any) {
       console.error("Password reset error:", error);
-      setPasswordMessage({
+      setProfileMessage({
         kind: "error",
         text: getAuthErrorMessage(error?.code),
       });
@@ -4897,82 +4923,90 @@ export default function App(): JSX.Element | null {
                   value: currentUser.email || "",
                   readOnly: true,
                   disabled: true,
+                  autoComplete: "username",
                 })}
-                <button
-                  type="submit"
-                  disabled={profileSaving}
-                  className="w-full py-3 bg-blue-600 text-white font-bold rounded-lg hover:bg-blue-700 active:scale-95 transition-all flex items-center justify-center gap-2 disabled:opacity-60 disabled:active:scale-100"
-                >
-                  {profileSaving ? (
-                    <Loader2 size={18} className="animate-spin" />
-                  ) : (
-                    <CheckCircle size={18} />
-                  )}
-                  Save Profile
-                </button>
-              </form>
 
-              {/* CHANGE PASSWORD */}
-              <form
-                onSubmit={handlePasswordChange}
-                noValidate
-                className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm space-y-4"
-              >
-                <div className="flex items-center gap-2">
-                  <Lock className="text-blue-500" size={20} />
-                  <h3 className="font-bold text-slate-700">Change Password</h3>
-                </div>
-                {renderFormMessage(passwordMessage)}
-                {/* Hidden username so password managers know which account */}
-                <input
-                  type="email"
-                  value={currentUser.email || ""}
-                  autoComplete="username"
-                  readOnly
-                  hidden
-                />
-                {renderAuthInput("Current Password", <Lock size={16} />, {
-                  type: "password",
-                  value: currentPassword,
-                  onChange: (e) => setCurrentPassword(e.target.value),
-                  placeholder: "Enter current password",
-                  autoComplete: "current-password",
-                })}
-                <div className="text-right -mt-2">
-                  <button
-                    type="button"
-                    onClick={handleProfileResetEmail}
-                    className="text-xs text-blue-600 font-bold hover:underline"
-                  >
-                    Forgot your current password?
-                  </button>
-                </div>
-                {renderAuthInput("New Password", <Lock size={16} />, {
-                  type: "password",
-                  value: newPassword,
-                  onChange: (e) => setNewPassword(e.target.value),
-                  placeholder: "At least 6 characters",
-                  autoComplete: "new-password",
-                })}
-                {renderAuthInput("Confirm New Password", <Lock size={16} />, {
-                  type: "password",
-                  value: confirmPassword,
-                  onChange: (e) => setConfirmPassword(e.target.value),
-                  placeholder: "Type it again",
-                  autoComplete: "new-password",
-                })}
-                <button
-                  type="submit"
-                  disabled={passwordSaving}
-                  className="w-full py-3 bg-blue-600 text-white font-bold rounded-lg hover:bg-blue-700 active:scale-95 transition-all flex items-center justify-center gap-2 disabled:opacity-60 disabled:active:scale-100"
-                >
-                  {passwordSaving ? (
-                    <Loader2 size={18} className="animate-spin" />
-                  ) : (
-                    <Lock size={18} />
-                  )}
-                  Change Password
-                </button>
+                {/* PASSWORD: masked until "Change password" is clicked, then
+                    it becomes the current password and the new ones appear */}
+                {changingPassword ? (
+                  <>
+                    {renderAuthInput("Current Password", <Lock size={16} />, {
+                      type: "password",
+                      value: currentPassword,
+                      onChange: (e) => setCurrentPassword(e.target.value),
+                      placeholder: "Enter current password",
+                      autoComplete: "current-password",
+                      autoFocus: true,
+                    })}
+                    <div className="flex justify-between -mt-2">
+                      <button
+                        type="button"
+                        onClick={handleProfileResetEmail}
+                        className="text-xs text-blue-600 font-bold hover:underline"
+                      >
+                        Forgot your current password?
+                      </button>
+                      <button
+                        type="button"
+                        onClick={cancelPasswordChange}
+                        className="text-xs text-slate-500 font-bold hover:underline"
+                      >
+                        Cancel
+                      </button>
+                    </div>
+                    {renderAuthInput("New Password", <Lock size={16} />, {
+                      type: "password",
+                      value: newPassword,
+                      onChange: (e) => setNewPassword(e.target.value),
+                      placeholder: "At least 6 characters",
+                      autoComplete: "new-password",
+                    })}
+                    {renderAuthInput("Confirm New Password", <Lock size={16} />, {
+                      type: "password",
+                      value: confirmPassword,
+                      onChange: (e) => setConfirmPassword(e.target.value),
+                      placeholder: "Type it again",
+                      autoComplete: "new-password",
+                    })}
+                  </>
+                ) : (
+                  <>
+                    {renderAuthInput("Password", <Lock size={16} />, {
+                      type: "text",
+                      value: "********",
+                      readOnly: true,
+                      disabled: true,
+                      tabIndex: -1,
+                    })}
+                    <div className="-mt-2">
+                      <button
+                        type="button"
+                        onClick={openPasswordChange}
+                        className="text-xs text-blue-600 font-bold hover:underline"
+                      >
+                        Change password
+                      </button>
+                    </div>
+                  </>
+                )}
+
+                {/* Only shows once something has been edited */}
+                {profileDirty && (
+                  <div className="flex justify-end">
+                    <button
+                      type="submit"
+                      disabled={profileSaving}
+                      className="px-5 py-1.5 bg-blue-600 text-white text-sm font-bold rounded-full shadow-sm hover:bg-blue-700 active:scale-95 transition-all flex items-center gap-1.5 disabled:opacity-60 disabled:active:scale-100"
+                    >
+                      {profileSaving ? (
+                        <Loader2 size={14} className="animate-spin" />
+                      ) : (
+                        <CheckCircle size={14} />
+                      )}
+                      Save
+                    </button>
+                  </div>
+                )}
               </form>
             </>
           )}
