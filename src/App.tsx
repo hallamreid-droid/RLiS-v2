@@ -2139,8 +2139,9 @@ export default function App(): JSX.Element | null {
     (profileForm.firstName !== userProfile.firstName ||
       profileForm.lastName !== userProfile.lastName ||
       profileForm.institution !== userProfile.institution);
+  // Typing only the current password isn't an edit: a new one is needed too
   const passwordChanged =
-    changingPassword && !!(currentPassword || newPassword || confirmPassword);
+    changingPassword && !!(newPassword || confirmPassword);
   const profileDirty = profileChanged || passwordChanged;
 
   const openPasswordChange = () => {
@@ -5017,11 +5018,6 @@ export default function App(): JSX.Element | null {
           {/* API Key Tab Content */}
           {settingsTab === "apiKey" && (
             <div className="bg-white p-5 rounded-xl border border-slate-200 shadow-sm">
-              <div className="flex items-center gap-2 mb-3">
-                <Key className="text-blue-500" size={20} />
-                <h3 className="font-bold text-slate-700">Gemini API Key</h3>
-              </div>
-
               <input
                 type="text"
                 value={apiKey}
